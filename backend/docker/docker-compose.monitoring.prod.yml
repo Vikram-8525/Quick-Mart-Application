@@ -1,0 +1,164 @@
+# Project name pinned: these files live in backend/docker/, but volumes and
+# the network must keep their original names (backend_kafka-data, …).
+name: backend
+
+services:
+
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    container_name: quickcommerce-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Recording rules that compute quickcommerce_infra_status / quickcommerce_infra_response_ms
+      # (referenced by rule_files in prometheus.yml). Without this mount the infra
+      # health series never load and infra alerts can't fire.
+      - ./prometheus-rules.yml:/etc/prometheus/prometheus-rules.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.enable-lifecycle'
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Linux fix: resolves host machine IP from inside container
+    networks:
+      - monitoring
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: quickcommerce-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - ../.env.prod                         # production secrets
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SMTP_ENABLED=true
+      - GF_SMTP_HOST=${SMTP_HOST}:${SMTP_PORT}
+      - GF_SMTP_USER=${SMTP_USERNAME}
+      - GF_SMTP_PASSWORD=${SMTP_PASSWORD}
+      - GF_SMTP_FROM_ADDRESS=${SMTP_USERNAME}
+      - GF_SMTP_FROM_NAME=QuickCommerce Monitoring
+      - GF_SMTP_STARTTLS_POLICY=MandatoryStartTLS
+      - GF_ALERTING_ENABLED=false
+      - GF_UNIFIED_ALERTING_ENABLED=true
+    volumes:
+      - grafana_data:/var/lib/grafana
+      # Prod: datasources
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      # Prod: dashboards.yml (common) + prod-dashboards.yml (Oracle VM Free Tier)
+      # dev-dashboards.yml (Mac System Resources) NOT mounted
+      - ./grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./grafana/provisioning/dashboards/prod-dashboards.yml:/etc/grafana/provisioning/dashboards/prod-dashboards.yml:ro
+      # Prod: full alerting — includes oracle-vm-alerts.yml
+      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      # Prod: common + prod dashboards only (no dashboards-dev → no Mac System Resources)
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/dashboards-prod:/var/lib/grafana/dashboards-prod:ro
+    depends_on:
+      - prometheus
+    networks:
+      - monitoring
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:latest
+    container_name: quickcommerce-kafka-exporter
+    restart: unless-stopped
+    ports:
+      - "9308:9308"
+    command:
+      - "--kafka.server=kafka:29092"   # internal Docker listener — advertises 'kafka:29092' which resolves inside Docker
+      - "--offset.show-all"            # export lag for ALL consumer groups, even when lag=0
+                                       # without this, kafka_consumergroup_lag only appears when lag>0
+                                       # causing "No data" in Grafana panels on healthy environments
+    networks:
+      - monitoring                    # Prometheus can resolve kafka-exporter:9308
+      - backend_quickcommerce-network       # so 'kafka' hostname resolves
+
+  node-exporter:
+    image: prom/node-exporter:v1.7.0
+    container_name: quickcommerce-node-exporter
+    restart: unless-stopped
+    ports:
+      - "9100:9100"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    networks:
+      - monitoring
+
+  # ── MongoDB Exporter — Atlas connectivity health ───────────────────────────
+  # Exports mongodb_up=1 (healthy) / 0 (unreachable). prometheus-rules.yml maps
+  # this to quickcommerce_infra_status{component="MONGODB"}.
+  # MONGO_URI is sourced from the host shell (start.sh exports it from .env.prod).
+  mongodb-exporter:
+    image: percona/mongodb_exporter:0.40.0
+    container_name: quickcommerce-mongodb-exporter
+    restart: unless-stopped
+    ports:
+      - "9216:9216"
+    environment:
+      - MONGODB_URI=${MONGO_URI}
+    command:
+      - "--web.listen-address=:9216"
+      # Flag name is mongodb.direct-connect in percona/mongodb_exporter 0.40.0 — required
+      # for Atlas (mongodb+srv:// resolves to multiple hosts). The bare --no-direct-connect
+      # form is unrecognized and makes the exporter print usage and crash-loop.
+      - "--no-mongodb.direct-connect"
+      # Emits the mongodb_up gauge that prometheus-rules.yml maps to component="MONGODB".
+      - "--compatible-mode"
+    networks:
+      - monitoring
+
+  # ── Redis Exporter — Upstash (cloud) connectivity health ───────────────────
+  # Exports redis_up=1 (healthy) / 0 (unreachable). prometheus-rules.yml maps this
+  # to quickcommerce_infra_status{component="REDIS"}.
+  # Prod Redis is Upstash — TLS required, so REDIS_ADDR uses the rediss:// scheme.
+  # REDIS_HOST/PORT/PASSWORD are sourced from the host shell (start.sh exports .env.prod).
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.59.0
+    container_name: quickcommerce-redis-exporter
+    restart: unless-stopped
+    ports:
+      - "9121:9121"
+    environment:
+      - REDIS_ADDR=rediss://${REDIS_HOST}:${REDIS_PORT}
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+    networks:
+      - monitoring                        # Upstash is a cloud endpoint — no Docker DNS needed
+
+  # ── Blackbox Exporter — HTTP probe for Cloudinary CDN ──────────────────────
+  # Prometheus (cloudinary-cdn job) drives probes through this; probe_success=1 if
+  # the endpoint responded. prometheus-rules.yml maps it to component="CDN".
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: quickcommerce-blackbox-exporter
+    restart: unless-stopped
+    ports:
+      - "9115:9115"
+    volumes:
+      - ./blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+    networks:
+      - monitoring
+
+volumes:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  monitoring:
+    driver: bridge
+  backend_quickcommerce-network:
+    external: true                     # created by docker-compose.infra.yml

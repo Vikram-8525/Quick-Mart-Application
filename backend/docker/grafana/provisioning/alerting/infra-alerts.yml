@@ -1,0 +1,130 @@
+apiVersion: 1
+
+# ── Contact Points ────────────────────────────────────────────────────────────
+# ADMIN_EMAIL is loaded from .env.dev via env_file in docker-compose.monitoring.yml
+
+contactPoints:
+  - orgId: 1
+    name: quickcommerce-email
+    receivers:
+      - uid: quickcommerce-email-rcv-v1
+        type: email
+        settings:
+          addresses: ${ADMIN_EMAIL}
+          singleEmail: false
+          # Pipe-delimited subject: "QuickCommerce Infra | <SEVERITY> | <COMPONENT> <STATE>"
+          #   firing  → CRITICAL | <COMPONENT> DOWN   (OVERALL → OVERALL DEGRADED)
+          #   resolved→ RESOLVED | <COMPONENT> UP     (OVERALL → OVERALL RECOVERED)
+          subject: 'QuickCommerce Infra | {{ if eq .Status "firing" }}CRITICAL{{ else }}RESOLVED{{ end }} | {{ if eq .Status "firing" }}{{ if eq .GroupLabels.component "OVERALL" }}OVERALL DEGRADED{{ else }}{{ .GroupLabels.component }} DOWN{{ end }}{{ else }}{{ if eq .GroupLabels.component "OVERALL" }}OVERALL RECOVERED{{ else }}{{ .GroupLabels.component }} UP{{ end }}{{ end }}'
+          message: |
+            {{ len .Alerts.Firing }} alert(s) firing, {{ len .Alerts.Resolved }} resolved.
+
+            {{ range .Alerts.Firing }}
+            🔴 ALERT: {{ .Labels.alertname }}
+            Component : {{ .Labels.component }}
+            Summary   : {{ .Annotations.summary }}
+            Details   : {{ .Annotations.description }}
+            Fired at  : {{ .StartsAt.Format "2006-01-02 15:04:05 IST" }}
+            {{ end }}
+
+            {{ range .Alerts.Resolved }}
+            ✅ RECOVERED: {{ .Labels.component }} is working fine now
+            Alert     : {{ .Labels.alertname }}
+            Component : {{ .Labels.component }}
+            Recovered : {{ .EndsAt.Format "2006-01-02 15:04:05 IST" }}
+            {{ end }}
+        disableResolveMessage: false
+
+# ── Notification Policy ───────────────────────────────────────────────────────
+policies:
+  - orgId: 1
+    receiver: quickcommerce-email
+    group_by: ['alertname', 'component']
+    group_wait: 10s
+    group_interval: 1m
+    repeat_interval: 2h
+
+# ── Alert Rules ───────────────────────────────────────────────────────────────
+groups:
+  - orgId: 1
+    name: infra-health
+    folder: QuickCommerce Alerts
+    # Evaluate every 10s so a >20s outage is caught quickly (see `for` on each rule).
+    interval: 10s
+
+    rules:
+
+      # Fires when any individual component (MongoDB/Redis/Kafka/CDN) is FAILED for > 20s
+      - uid: infra-comp-down-v2
+        title: Infrastructure Component Down
+        condition: C
+        for: 20s
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.component }} is DOWN"
+          description: "{{ $labels.component }} has been FAILED for more than 20 seconds. Check the QuickCommerce Grafana infra health panel."
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              expr: quickcommerce_infra_status{component!="OVERALL"}
+              instant: true
+              legendFormat: "{{ component }}"
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              refId: C
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [1]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+
+      # Fires when OVERALL is FAILED for > 30s (one or more components are down)
+      - uid: infra-overall-down-v2
+        title: QuickCommerce Infrastructure Degraded
+        condition: C
+        for: 30s
+        labels:
+          severity: critical
+          component: OVERALL
+        annotations:
+          summary: "QuickCommerce infrastructure is DEGRADED"
+          description: "One or more infrastructure components (MongoDB/Redis/Kafka/CDN) are DOWN. Check the Grafana infra health panel immediately."
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              expr: quickcommerce_infra_status{component="OVERALL"}
+              instant: true
+              legendFormat: OVERALL
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              refId: C
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [1]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
